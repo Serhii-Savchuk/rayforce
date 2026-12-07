@@ -200,9 +200,12 @@ descending:
          funcs: {total: (sum Price)}})
 ```
 
-The `part:` keys group rows as `select`'s `by:` does: a float `-0.0` is
-the key `0.0`, for one key or several
-([#2170](https://github.com/RayforceDB/rayforce/issues/2170)).
+The `part:` keys group rows as `select`'s `by:` does, for one key or
+several: a float `-0.0` is the key `0.0`
+([#2170](https://github.com/RayforceDB/rayforce/issues/2170)), every null
+or NaN float, F32 or F64, is one key, and two GUIDs are one key when their
+bytes are, so an aggregate over a partition reads the rows `by:` puts in
+that group ([#2169](https://github.com/RayforceDB/rayforce/issues/2169)).
 
 ### Rank and Order
 
