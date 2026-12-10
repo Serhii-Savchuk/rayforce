@@ -100,6 +100,10 @@ static bool table_has_sym_cols(ray_t* tbl) {
     return false;
 }
 
+bool ray_splay_has_sym_cols(ray_t* tbl) {
+    return table_has_sym_cols(tbl);
+}
+
 /* The symfile of SYM column `name` under the per-column layout: the dotfile
  * `<dir>/.<name>.sym` next to the column file (dir: the directory holding
  * the columns, a generation or the table root of a table written once).
@@ -942,6 +946,66 @@ static ray_err_t splay_write_col(ray_t* col, const char* path, const char* name,
     return err;
 }
 
+/* The longest path the store's 1024-byte path buffers hold. */
+#define SPLAY_PATH_MAX 1023
+
+/* A save whose paths would not fit: which path (0 the table directory, 1
+ * the symfile) and by how many bytes, read by ray_splay_path_over. */
+static _Thread_local struct { bool set; int which; int64_t over; } g_splay_path_over;
+
+static void splay_note_path_over(int which, int64_t over) {
+    g_splay_path_over.set = true;
+    g_splay_path_over.which = which;
+    g_splay_path_over.over = over;
+}
+
+bool ray_splay_path_over(int* which, int64_t* over) {
+    bool set = g_splay_path_over.set;
+    if (set) { *which = g_splay_path_over.which; *over = g_splay_path_over.over; }
+    g_splay_path_over.set = false;
+    return set;
+}
+
+/* The longest name a column's files take after dir: the file itself, its
+ * .tmp (generations 0 and 1), a streamed (parted) column's
+ * .stream-<name>.pool, a linked column's .link.tmp (written only while the
+ * path is one byte shorter than the buffer allows) and a per-column
+ * symfile's .tmp. */
+static size_t splay_col_path_need(ray_t* col, size_t len, uint8_t gen, bool sym_col) {
+    bool streamed = splay_slot_parted(col);
+    size_t need = streamed ? len + 14 : gen != 2 ? len + 5 : len + 1;
+    if (!streamed && gen != 2 && col && !RAY_IS_ERR(col) &&
+        (col->type == RAY_I32 || col->type == RAY_I64) &&
+        (col->attrs & RAY_ATTR_HAS_LINK) && need < len + 11)
+        need = len + 11;
+    if (sym_col && splay_slot_type(col) == RAY_SYM && need < len + 10)
+        need = len + 10;
+    return need;
+}
+
+/* Every path this save builds fits SPLAY_PATH_MAX: the columns' files, the
+ * schema's /.d.tmp, a generation's /.current.tmp and the shared symfile's
+ * .tmp and .lk.  Checked before a file is written, so a save that cannot
+ * finish starts none (#2588). */
+static ray_err_t splay_check_path_lens(ray_t* tbl, const char* dir, const uint8_t* gens,
+                                       bool staged, bool sym_col, const char* sym_path) {
+    size_t need = staged ? 13 : 7;
+    int64_t nc = ray_table_ncols(tbl);
+    for (int64_t c = 0; c < nc; c++) {
+        ray_t* na = ray_sym_str(ray_table_col_name(tbl, c));
+        if (!na) continue;
+        size_t n = splay_col_path_need(splay_slot(tbl, c), ray_str_len(na), gens[c], sym_col);
+        if (n > need) need = n;
+    }
+    int64_t over = (int64_t)(strlen(dir) + need) - SPLAY_PATH_MAX;
+    if (over > 0) { splay_note_path_over(0, over); return RAY_ERR_RANGE; }
+    if (sym_path && !sym_col && table_has_sym_cols(tbl)) {
+        over = (int64_t)(strlen(sym_path) + 4) - SPLAY_PATH_MAX;
+        if (over > 0) { splay_note_path_over(1, over); return RAY_ERR_RANGE; }
+    }
+    return RAY_OK;
+}
+
 /* write: the held lock's state (mode, current generation; receives the
  * resolved generations), or NULL for a private directory. */
 static ray_err_t splay_write_table_cols(ray_t* tbl, ray_t* gen_src, const char* dir,
@@ -982,6 +1046,9 @@ static ray_err_t splay_write_table_cols(ray_t* tbl, ray_t* gen_src, const char* 
                                                  ray_str_ptr(na), ray_str_len(na), &gens[c]);
         if (gerr != RAY_OK) { ray_free_raw(gens); return gerr; }   /* nothing written yet */
     }
+    ray_err_t lerr = splay_check_path_lens(tbl, dir, gens, write && write->staged, sym_col,
+                                           sym_path);
+    if (lerr != RAY_OK) { ray_free_raw(gens); return lerr; }
     if (write) { ray_free_raw(write->gens); write->gens = gens; write->ngens = ncols_res; }
     ray_err_t ret = RAY_OK;
     ray_t* schema = NULL;
@@ -1432,7 +1499,10 @@ ray_err_t ray_splay_write_begin(const char* dir, ray_splay_write_t* write) {
 
     char path[1024];
     n = snprintf(path, sizeof(path), "%s/.write.lock", write->root);
-    if (n < 0 || (size_t)n >= sizeof(path)) return RAY_ERR_RANGE;
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        if (n > 0) splay_note_path_over(0, (int64_t)n - SPLAY_PATH_MAX);
+        return RAY_ERR_RANGE;
+    }
     ray_err_t err = RAY_ERR_IO;
     for (int attempt = 0; attempt < 8 && !write->locked; attempt++) {
         splay_find_missing(write->root, write->created, sizeof(write->created));
@@ -1516,8 +1586,11 @@ ray_err_t ray_splay_write_begin(const char* dir, ray_splay_write_t* write) {
         snprintf(write->generation, sizeof(write->generation), ".generations/g-%lu-%lu-%lu",
                  (unsigned long)time(NULL), (unsigned long)getpid(), seq);
         n = snprintf(write->dir, sizeof(write->dir), "%s/%s", write->root, write->generation);
-        if (n < 0 || (size_t)n >= sizeof(write->dir))
+        if (n < 0 || (size_t)n + 13 > SPLAY_PATH_MAX) {   /* and its /.current.tmp */
+            if (n > 0) splay_note_path_over(0, (int64_t)n + 13 - SPLAY_PATH_MAX);
+            write->dir[0] = '\0';   /* not created: finish removes nothing */
             return ray_splay_write_finish(write, RAY_ERR_RANGE, false);
+        }
 #ifdef RAY_OS_WINDOWS
         if (CreateDirectoryA(write->dir, NULL)) break;
         if (GetLastError() != ERROR_ALREADY_EXISTS)
