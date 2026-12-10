@@ -552,6 +552,56 @@ static test_result_t test_as_matrix_types(void) {
     PASS();
 }
 
+/* The core makes its own function objects with ray_fn_core_unary, _binary
+ * or _vary, which give them their own name.  The public constructors make
+ * an embedder's native, which a query judges as a call with an effect that
+ * takes its arguments whole (#2585, #2604), so a core path that made one
+ * with them would move its query's answers.  Outside env.c, which defines
+ * them, a call of a public constructor is allowed only at a registration
+ * that names the object, marked so. */
+static bool public_ctor_hit(const char* line) {
+    static const char* const needles[] = { "ray_fn_unary(", "ray_fn_binary(", "ray_fn_vary(", NULL };
+    for (int i = 0; needles[i]; i++) {
+        const char* q = line;
+        while ((q = strstr(q, needles[i])) != NULL) {
+            if (q == line || !(q[-1] == '_' || (q[-1] >= 'a' && q[-1] <= 'z') || (q[-1] >= '0' && q[-1] <= '9')))
+                return true;
+            q++;
+        }
+    }
+    return false;
+}
+
+static void check_public_ctor(const char* p, const char* rel, srccheck_acc_t* acc) {
+    acc->nseen++;
+    if (strcmp(rel, "src/lang/env.c") == 0 || strcmp(rel, "src/lang/env.h") == 0) return;
+    FILE* f = fopen(p, "rb");
+    if (!f) return;
+    char line[4096]; int ln = 0;
+    while (fgets(line, sizeof line, f)) {
+        ln++;
+        if (!public_ctor_hit(line) || strstr(line, "/* registered: ")) continue;
+        if (!acc->nbad) snprintf(acc->bad, sizeof acc->bad, "%s:%d makes a function object with a public constructor", rel, ln);
+        acc->nbad++;
+    }
+    fclose(f);
+}
+
+static test_result_t test_core_fn_own_ctor(void) {
+    TEST_ASSERT_TRUE(public_ctor_hit("    ray_t* fn = ray_fn_vary(\"path\", RAY_FN_NONE, f);"));
+    TEST_ASSERT_TRUE(public_ctor_hit("x = ray_fn_unary(n, 0, f);"));
+    TEST_ASSERT_FALSE(public_ctor_hit("    ray_t* fn = ray_fn_core_vary(\"path\", RAY_FN_NONE, f);"));
+    TEST_ASSERT_FALSE(public_ctor_hit(" * ray_fn_unary / ray_fn_binary / ray_fn_vary give"));
+    struct stat st;
+    const char* root = stat("src/table/table.c", &st) == 0 ? "." : "..";
+    char dir[64]; snprintf(dir, sizeof dir, "%s/src", root);
+    srccheck_acc_t acc = { "", 0, 0, false };
+    walk(dir, "src", &acc, check_public_ctor);
+    TEST_ASSERT_FMT(acc.nseen > 50, "source tree not scanned (%d files)", acc.nseen);
+    TEST_ASSERT_FMT(acc.nbad == 0, "%s (%d sites)", acc.bad, acc.nbad);
+    PASS();
+}
+
 const test_entry_t srccheck_entries[] = {
     { "srccheck/no_legacy_getters", test_no_legacy_getters, NULL, NULL },
     { "srccheck/no_raw_column_list",  test_no_raw_column_list,  NULL, NULL },
@@ -565,5 +615,6 @@ const test_entry_t srccheck_entries[] = {
     { "srccheck/no_p3_markers",              test_no_p3_markers,              NULL, NULL },
     { "srccheck/encidx_float_bits",          test_encidx_float_bits,          NULL, NULL },
     { "srccheck/as_matrix_types",            test_as_matrix_types,            NULL, NULL },
+    { "srccheck/core_fn_own_ctor",           test_core_fn_own_ctor,           NULL, NULL },
     { NULL, NULL, NULL, NULL },
 };
